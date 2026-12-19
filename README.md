@@ -2,7 +2,18 @@
 
 Android 13+ custom builds. Receive text, URLs shared as text and one or
 multiple attachments through the Android Sharesheet. This package adds an
-exported receiver activity. It is unavailable in Surface Go and on iOS.
+exported receiver activity. It is unavailable in Surface Go.
+
+## iOS
+
+Set `SURFACE_SHARE_TARGET_GROUP=group.your.bundle.id` before building. Add an
+iOS 16+ Share Extension target with `ios/ShareViewController.swift`, and set
+`SurfaceShareGroup` in its Info.plist to the same value. Enable that App Group
+in both targets and profiles. Set `NSExtensionPrincipalClass` to
+`$(PRODUCT_MODULE_NAME).ShareViewController` instead of using a storyboard.
+Use the `com.apple.share-services` extension point with activation for text,
+one web URL and up to eight files. Embed the signed extension in `PlugIns`
+and sign the containing app. Open the app manually to consume the shared inbox.
 
 ```sh
 composer config repositories.share-target vcs https://github.com/SurfacePHP/share-target.git
