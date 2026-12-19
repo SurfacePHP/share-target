@@ -50,3 +50,13 @@ owned by this app. A cancelled import does not enqueue a share.
 `zip -Xq receiver.aar AndroidManifest.xml`. The AndroidX dependency selects
 the Gradle manifest merger. Run `php tests/contract.php /path/to/surface/autoload.php`
 for the PHP contract. Verify real shares on Android before publishing.
+
+
+## Desktop support
+
+Linux and Windows: configure the file manager action to launch the packaged application with `--surface-share` followed by 1–8 absolute file paths. Call peek on launch. Requires confirmation (Zenity or Windows PowerShell). Private copies are limited to 32 MiB per import. This is a file action, not a system-wide share sheet. No text import on these targets.
+
+
+## macOS desktop
+
+Build `bash native/macos/build.sh /absolute/path/libsurface_plugin_share_target.dylib` for macOS 13+. Use macos/ShareViewController.swift as the principal class of a signed macOS Share Extension. Set SurfaceShareGroup in both Info.plists, enable the matching App Group in both profiles. Use text/URL and file activation rules. Open the app to consume the inbox.
