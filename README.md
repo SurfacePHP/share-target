@@ -1,4 +1,14 @@
-# SurfacePHP Share Target
+<p align="center">
+  <a href="https://github.com/SurfacePHP/surface"><img src="docs/banner.svg" alt="SurfacePHP Share Target" width="100%"></a>
+</p>
+
+<p align="center"><strong>Receive Android shares and iOS Share Extension imports</strong></p>
+
+<p align="center">
+  <a href="https://packagist.org/packages/surfacephp/share-target"><img alt="Packagist downloads" src="https://img.shields.io/packagist/dt/surfacephp/share-target?style=flat-square&amp;logo=packagist"></a>
+</p>
+
+<p align="center"><a href="LICENSE">MIT</a> · <a href="https://opencollective.com/surfacephp">Sponsor SurfacePHP</a></p>
 
 Android 13+ custom builds. Receive text, URLs shared as text and one or
 multiple attachments through the Android Sharesheet. This package adds an
@@ -16,8 +26,7 @@ one web URL and up to eight files. Embed the signed extension in `PlugIns`
 and sign the containing app. Open the app manually to consume the shared inbox.
 
 ```sh
-composer config repositories.share-target vcs https://github.com/SurfacePHP/share-target.git
-composer require surfacephp/share-target:dev-main
+composer require surfacephp/share-target
 surface build . ../share.apk --platform android
 ```
 
