@@ -1,5 +1,6 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="dev.surfacephp.plugins.sharetarget">
+    <uses-sdk android:minSdkVersion="33" android:targetSdkVersion="33"/>
     <application>
         <activity android:name="dev.surfacephp.plugins.sharetarget.ReceiveActivity"
             android:exported="true" android:theme="@android:style/Theme.Material.Light.Dialog.NoActionBar">

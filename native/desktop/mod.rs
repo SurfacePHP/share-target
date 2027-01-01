@@ -3,18 +3,36 @@ mod abi;
 use serde_json::{json, Value};
 use std::{
     sync::{
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, TryRecvError},
-        Mutex,
+        Arc, Mutex,
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 type Reply = Result<Value, String>;
 struct Job {
     id: String,
     start: Instant,
     rx: Receiver<Reply>,
+    cancel: Arc<AtomicBool>,
+    worker: std::thread::JoinHandle<()>,
 }
 static JOB: Mutex<Option<Job>> = Mutex::new(None);
+
+#[no_mangle]
+pub extern "C" fn surface_plugin_shutdown() {
+    if let Some(job) = JOB.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        job.cancel.store(true, Ordering::Release);
+        let start = Instant::now();
+        while !job.worker.is_finished() && start.elapsed() < Duration::from_secs(1) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if job.worker.is_finished() {
+            let _ = job.worker.join();
+        }
+    }
+}
+
 fn dispatch(op: &str, p: &Value) -> Reply {
     let mut slot = JOB.lock().map_err(|_| "worker unavailable")?;
     if op == "poll" {
@@ -27,14 +45,17 @@ fn dispatch(op: &str, p: &Value) -> Reply {
             Err(TryRecvError::Empty) if job.start.elapsed().as_secs() < 600 => {
                 return Ok(json!({"done":false}))
             }
-            _ => Err("worker interrupted or timed out".into()),
+            _ => {
+                job.cancel.store(true, Ordering::Release);
+                Err("worker interrupted or timed out".into())
+            }
         };
         *slot = None;
         return result;
     }
     if slot
         .as_ref()
-        .is_some_and(|j| j.start.elapsed().as_secs() < 600)
+        .is_some_and(|j| !j.worker.is_finished() || j.start.elapsed().as_secs() < 600)
     {
         return Err("busy".into());
     }
@@ -45,15 +66,19 @@ fn dispatch(op: &str, p: &Value) -> Reply {
     let (tx, rx) = mpsc::channel();
     let op = op.to_owned();
     let p = p.clone();
-    std::thread::Builder::new()
+    let cancel = Arc::new(AtomicBool::new(false));
+    let stop = cancel.clone();
+    let worker = std::thread::Builder::new()
         .spawn(move || {
-            let _ = tx.send(perform(&op, &p).map_err(|e| e.to_string()));
+            let _ = tx.send(perform(&op, &p, &stop).map_err(|e| e.to_string()));
         })
         .map_err(|_| "cannot spawn worker")?;
     *slot = Some(Job {
         id: id.clone(),
         rx,
         start: Instant::now(),
+        cancel,
+        worker,
     });
     Ok(json!({"request":id}))
 }
@@ -89,7 +114,17 @@ fn directory() -> Outcome<PathBuf> {
     if !path.is_absolute() {
         return Err("absolute app data directory required".into());
     }
-    std::fs::create_dir_all(&path)?;
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(&path)?;
+    if !path.symlink_metadata()?.is_dir() {
+        return Err("invalid inbox directory".into());
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -107,7 +142,97 @@ fn valid(s: &str) -> bool {
         && s.bytes()
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
-fn import(dir: &std::path::Path) -> Outcome<()> {
+fn confirm(prompt: &str, stop: &AtomicBool) -> Outcome<bool> {
+    use std::process::{Command, Stdio};
+    #[cfg(target_os = "linux")]
+    let mut cmd = {
+        use std::os::unix::process::CommandExt;
+        let mut command = Command::new("zenity");
+        command
+            .args([
+                "--question",
+                "--no-markup",
+                "--text",
+                prompt,
+                "--timeout=300",
+            ])
+            .env("ZENITY_OK", "0")
+            .env("ZENITY_CANCEL", "42")
+            .env("ZENITY_ESC", "42")
+            .env("ZENITY_ERROR", "43")
+            .env("ZENITY_TIMEOUT", "44");
+        let parent = std::process::id();
+        unsafe {
+            command.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::getppid() as u32 != parent {
+                    return Err(std::io::Error::from_raw_os_error(libc::EINTR));
+                }
+                Ok(())
+            });
+        }
+        command
+    };
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut command = Command::new("powershell.exe");
+        command.env("SURFACE_SHARE_PROMPT", prompt)
+            .args(["-STA", "-NoProfile", "-NonInteractive", "-Command",
+                "$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.Windows.Forms; if ([Windows.Forms.MessageBox]::Show($env:SURFACE_SHARE_PROMPT, 'Share', 'YesNo') -ne 'Yes') {exit 42}"]);
+        command
+    };
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| "confirmation unavailable")?;
+    let start = Instant::now();
+    loop {
+        if stop.load(Ordering::Acquire) || start.elapsed().as_secs() >= 300 {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("confirmation timed out or interrupted".into());
+        }
+        if let Some(status) = child.try_wait()? {
+            return match status.code() {
+                Some(0) => Ok(true),
+                Some(42) => Ok(false),
+                Some(44) => Err("confirmation timed out".into()),
+                _ => Err("confirmation failed".into()),
+            };
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+// Serialize the capacity check and publication across independent launches.
+// Keep the lock out of the user interaction and release it on process exit.
+fn lock(dir: &std::path::Path, stop: &AtomicBool) -> Outcome<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let guard = options.open(dir.join(".inbox.lock"))?;
+    let start = Instant::now();
+    loop {
+        if stop.load(Ordering::Acquire) || start.elapsed().as_secs() >= 10 {
+            return Err("inbox busy".into());
+        }
+        match guard.try_lock() {
+            Ok(()) => return Ok(guard),
+            Err(fs::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(20)),
+            Err(fs::TryLockError::Error(err)) => return Err(err.into()),
+        }
+    }
+}
+
+fn import(dir: &std::path::Path, stop: &AtomicBool) -> Outcome<()> {
     let args: Vec<_> = std::env::args_os()
         .skip(if cfg!(windows) { 1 } else { 2 })
         .collect();
@@ -136,58 +261,95 @@ fn import(dir: &std::path::Path) -> Outcome<()> {
         prompt.push('\n');
         prompt.push_str(path);
     }
-    #[cfg(target_os = "linux")]
-    let consent = std::process::Command::new("zenity")
-        .args(["--question", "--no-markup", "--text", &prompt])
-        .status()?;
-    #[cfg(windows)]
-    let consent=std::process::Command::new("powershell.exe")
-        .env("SURFACE_SHARE_PROMPT",prompt)
-        .args(["-STA","-NoProfile","-Command","$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.Windows.Forms; if ([Windows.Forms.MessageBox]::Show($env:SURFACE_SHARE_PROMPT, 'Share', 'YesNo') -ne 'Yes') {exit 1}"]).status()?;
-    if !consent.success() {
+    if !confirm(&prompt, stop)? {
         return Ok(());
     }
-    if fs::read_dir(dir)?
-        .flatten()
-        .filter(|e| valid(&e.file_name().to_string_lossy()))
-        .count()
-        >= 8
-    {
+    let _guard = lock(dir, stop)?;
+    let mut count = 0;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if valid(&name) {
+            count += 1;
+        } else if name.strip_prefix(".import-").is_some_and(valid) && entry.file_type()?.is_dir() {
+            fs::remove_dir_all(entry.path())?;
+        }
+    }
+    if count >= 8 {
         return Err("inbox full".into());
     }
-    let temp = tempfile::tempdir_in(dir)?;
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let temp = tempfile::Builder::new()
+        .prefix(&format!(".import-{id}"))
+        .rand_bytes(0)
+        .tempdir_in(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700))?;
+    }
     let mut left = 32 * 1024 * 1024u64;
     for (index, arg) in args[1..].iter().enumerate() {
         let path = PathBuf::from(arg);
         if !path.is_absolute() || !path.symlink_metadata()?.is_file() {
             return Err("expected local regular file".into());
         }
-        let mut input = fs::File::open(path)?.take(left + 1);
-        let mut out = fs::File::create_new(temp.path().join(format!("{index}.bin")))?;
-        let n = std::io::copy(&mut input, &mut out)?;
-        out.flush()?;
-        left = left.checked_sub(n).ok_or("32 MiB maximum")?;
+        let mut source = fs::OpenOptions::new();
+        let mut destination = fs::OpenOptions::new();
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            source.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            destination.mode(0o600);
+        }
+        let mut input = source.read(true).open(path)?;
+        if !input.metadata()?.is_file() {
+            return Err("expected local regular file".into());
+        }
+        let mut out = destination
+            .write(true)
+            .create_new(true)
+            .open(temp.path().join(format!("{index}.bin")))?;
+        let mut buffer = [0; 65536];
+        loop {
+            if stop.load(Ordering::Acquire) {
+                return Err("import interrupted".into());
+            }
+            let n = input.read(&mut buffer)?;
+            if n == 0 {
+                break;
+            }
+            left = left.checked_sub(n as u64).ok_or("32 MiB maximum")?;
+            out.write_all(&buffer[..n])?;
+        }
+        out.sync_all()?;
     }
-    fs::rename(
-        temp.path(),
-        dir.join(uuid::Uuid::new_v4().simple().to_string()),
-    )?;
+    if stop.load(Ordering::Acquire) {
+        return Err("import interrupted".into());
+    }
+    fs::rename(temp.path(), dir.join(id))?;
     Ok(())
 }
-fn perform(op: &str, p: &Value) -> Outcome {
+fn perform(op: &str, p: &Value, stop: &AtomicBool) -> Outcome {
+    if !matches!(op, "peek" | "remove") {
+        return Err("unknown operation".into());
+    }
     let dir = directory()?;
     if op == "remove" {
         let id = p["id"].as_str().filter(|s| valid(s)).ok_or("invalid id")?;
-        fs::remove_dir_all(dir.join(id))?;
+        let _guard = lock(&dir, stop)?;
+        match fs::remove_dir_all(dir.join(id)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
         return Ok(json!(true));
     }
-    if op != "peek" {
-        return Err("unknown operation".into());
+    static IMPORTED: AtomicBool = AtomicBool::new(false);
+    if !IMPORTED.swap(true, Ordering::SeqCst) {
+        import(&dir, stop)?;
     }
-    static IMPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if !IMPORTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
-        import(&dir)?;
-    }
+    let _guard = lock(&dir, stop)?;
     let mut items = Vec::new();
     for item in fs::read_dir(&dir)? {
         let item = item?;
@@ -202,10 +364,13 @@ fn perform(op: &str, p: &Value) -> Outcome {
     let mut files = vec![];
     for i in 0..8 {
         let path = dir.join(&id).join(format!("{i}.bin"));
-        if !path.is_file() {
-            break;
-        }
-        files.push(json!({"path":path,"bytes":path.metadata()?.len(),"mime":null}));
+        match path.symlink_metadata() {
+            Ok(meta) if meta.is_file() => {
+                files.push(json!({"path":path,"bytes":meta.len(),"mime":null}))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !files.is_empty() => break,
+            _ => return Err("invalid inbox file".into()),
+        };
     }
     Ok(json!({"id":id,"files":files,"text":null}))
 }
@@ -213,4 +378,16 @@ fn perform(op: &str, p: &Value) -> Outcome {
 fn ids() {
     assert!(!valid("../"));
     assert!(valid(&"b".repeat(32)));
+}
+
+#[test]
+fn stop_interrupts_waiting_for_another_import() {
+    let dir = tempfile::tempdir().unwrap();
+    let stop = AtomicBool::new(false);
+    let guard = lock(dir.path(), &stop).unwrap();
+    stop.store(true, Ordering::Release);
+    assert!(lock(dir.path(), &stop).is_err());
+    drop(guard);
+    stop.store(false, Ordering::Release);
+    assert!(lock(dir.path(), &stop).is_ok());
 }
